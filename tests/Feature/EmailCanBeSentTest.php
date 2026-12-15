@@ -179,6 +179,7 @@ class EmailCanBeSentTest extends TestCase
                     'cc' => 1,
                     'bcc' => 0,
                 ],
+                'custom_headers' => [],
                 'attachments' => [
                     [
                         'filename' => 'invoice.pdf',

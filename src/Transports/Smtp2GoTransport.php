@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Motomedialab\Smtp2Go\Transports;
 
 use Illuminate\Support\Arr;
@@ -16,12 +18,16 @@ use Symfony\Component\Mailer\Transport\AbstractTransport;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
 use Symfony\Component\Mime\Header\HeaderInterface;
+use Symfony\Component\Mime\Header\IdentificationHeader;
 use Symfony\Component\Mime\Header\MailboxListHeader;
 use Symfony\Component\Mime\MessageConverter;
 use Symfony\Component\Mime\Part\DataPart;
 
 class Smtp2GoTransport extends AbstractTransport
 {
+    /**
+     * The config of the mailer this transport sends for.
+     */
     protected array $config;
 
     protected string $endpoint = 'https://api.smtp2go.com/v3/email/send';
@@ -32,7 +38,10 @@ class Smtp2GoTransport extends AbstractTransport
      * The API carries the addressing and subject in fields of its own, so
      * repeating them as headers would conflict, and a Bcc header would expose
      * hidden recipients. SMTP2Go owns the envelope (Sender, Return-Path) and
-     * builds the MIME structure itself, refusing the last three outright.
+     * builds the MIME structure itself, refusing MIME-Version and the Content
+     * headers outright. It also dates and signs the message it builds, so a
+     * Date would be duplicated, and a DKIM signature over the original body
+     * would fail on arrival.
      */
     protected array $excludedHeaders = [
         'from',
@@ -45,6 +54,9 @@ class Smtp2GoTransport extends AbstractTransport
         'mime-version',
         'content-type',
         'content-transfer-encoding',
+        'date',
+        'received',
+        'dkim-signature',
     ];
 
     /**
@@ -56,11 +68,19 @@ class Smtp2GoTransport extends AbstractTransport
      */
     protected int $maxHeaderValueBytes = 255;
 
-    public function __construct(?EventDispatcherInterface $dispatcher = null, ?LoggerInterface $logger = null)
-    {
+    /**
+     * Laravel passes the sending mailer's config, so each mailer keeps its own
+     * API key and options. Built without one, it falls back to the mailer
+     * named smtp2go.
+     */
+    public function __construct(
+        ?EventDispatcherInterface $dispatcher = null,
+        ?LoggerInterface $logger = null,
+        array $config = [],
+    ) {
         parent::__construct($dispatcher, $logger);
 
-        $this->config = config('mail.mailers.smtp2go', []);
+        $this->config = $config ?: config('mail.mailers.smtp2go', []);
     }
 
     public function __toString(): string
@@ -91,7 +111,7 @@ class Smtp2GoTransport extends AbstractTransport
         ])->filter()->all();
 
         $response = Http::timeout(60)
-            ->withHeaders(['X-Smtp2go-Api-Key' => (string) config('mail.mailers.smtp2go.api_key')])
+            ->withHeaders(['X-Smtp2go-Api-Key' => (string) ($this->config['api_key'] ?? '')])
             ->post($this->endpoint, $data);
 
         if (! $response->successful() || $response->json('data.succeeded') < 1) {
@@ -150,7 +170,7 @@ class Smtp2GoTransport extends AbstractTransport
                 && ($header instanceof TagHeader || $header instanceof MetadataHeader))
             ->map(fn (HeaderInterface $header): array => [
                 'header' => $header->getName(),
-                'value' => trim(preg_replace('/\r\n(?=[ \t])/', '', $this->headerForApi($header)->getBodyAsString())),
+                'value' => $this->renderValue($this->headerForApi($header)),
             ])
             ->filter(fn (array $header): bool => $header['value'] !== '')
             ->filter(fn (array $header): bool => $this->fitsValueLimit($header))
@@ -174,22 +194,59 @@ class Smtp2GoTransport extends AbstractTransport
     }
 
     /**
+     * Render a header's value as the API takes it: encoded by Symfony, then
+     * unfolded onto one line and trimmed.
+     */
+    protected function renderValue(HeaderInterface $header): string
+    {
+        return trim(preg_replace('/\r\n(?=[ \t])/', '', $header->getBodyAsString()));
+    }
+
+    /**
      * Adapt a header to what SMTP2Go will actually deliver.
      *
      * SMTP2Go keeps only the first Reply-To address and silently drops the
      * rest, so only the first is sent. That matches what arrives, and stops a
      * long list from breaking the value limit for addresses that would be
-     * dropped anyway.
+     * dropped anyway. A long References header is trimmed rather than lost.
      */
     protected function headerForApi(HeaderInterface $header): HeaderInterface
     {
-        if ($header instanceof MailboxListHeader
-            && strtolower($header->getName()) === 'reply-to'
-            && count($header->getAddresses()) > 1) {
-            return new MailboxListHeader($header->getName(), [$header->getAddresses()[0]]);
+        $name = strtolower($header->getName());
+
+        if ($header instanceof MailboxListHeader && $name === 'reply-to' && count($header->getAddresses()) > 1) {
+            $firstOnly = clone $header;
+            $firstOnly->setAddresses([$header->getAddresses()[0]]);
+
+            return $firstOnly;
+        }
+
+        if ($header instanceof IdentificationHeader && $name === 'references') {
+            return $this->trimReferences($header);
         }
 
         return $header;
+    }
+
+    /**
+     * Fit a long References header within the value limit.
+     *
+     * A long thread soon outgrows the limit, and dropping the header would
+     * break threading. Following RFC 5322, the first ID (the thread's root) is
+     * kept along with as many of the latest as fit, dropping those just after
+     * the root. If even two IDs don't fit, the limit check leaves it out.
+     */
+    protected function trimReferences(IdentificationHeader $header): IdentificationHeader
+    {
+        $ids = $header->getIds();
+        $trimmed = clone $header;
+
+        while (count($ids) > 2 && strlen($this->renderValue($trimmed)) > $this->maxHeaderValueBytes) {
+            array_splice($ids, 1, 1);
+            $trimmed->setIds($ids);
+        }
+
+        return $trimmed;
     }
 
     /**

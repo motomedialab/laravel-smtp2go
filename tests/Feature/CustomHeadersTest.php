@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Tests\Feature;
 
 use Illuminate\Mail\Mailable;
@@ -219,6 +221,61 @@ class CustomHeadersTest extends TestCase
             && ! str_contains(json_encode($request['custom_headers']), 'hidden@example.com'));
     }
 
+    public function test_headers_owned_by_the_relay_are_not_forwarded()
+    {
+        // SMTP2Go dates and signs the message it builds, so a Date would be
+        // duplicated and a DKIM signature over the original body would fail
+        $this->sendRaw(function (Message $message) {
+            $message->getSymfonyMessage()->date(new \DateTimeImmutable('2026-01-01 00:00:00'));
+
+            $headers = $message->getHeaders();
+            $headers->addTextHeader('Received', 'from app.example.com by mail.example.com');
+            $headers->addTextHeader('DKIM-Signature', 'v=1; a=rsa-sha256; d=example.com; s=default');
+            $headers->addTextHeader('X-Kept', 'yes');
+        });
+
+        $this->assertSame([
+            ['header' => 'X-Kept', 'value' => 'yes'],
+        ], $this->sentHeaders());
+    }
+
+    public function test_long_references_keep_the_thread_root_and_the_latest_replies()
+    {
+        Log::spy();
+
+        $ids = array_map(fn (int $i): string => "reply-$i-".str_repeat('a', 20).'@mail.example.com', range(0, 7));
+
+        $this->sendRaw(fn (Message $message) => $message->getHeaders()->addIdHeader('References', $ids));
+
+        [$references] = $this->sentHeaders();
+        $sent = explode(' ', $references['value']);
+
+        $this->assertSame('References', $references['header']);
+        $this->assertLessThanOrEqual(255, strlen($references['value']));
+        $this->assertSame('<'.$ids[0].'>', $sent[0]);
+        $this->assertSame('<'.$ids[7].'>', end($sent));
+        $this->assertNotContains('<'.$ids[1].'>', $sent);
+        $this->assertSame(array_map(fn (string $id): string => "<$id>", array_slice($ids, -(count($sent) - 1))), array_slice($sent, 1));
+
+        Log::shouldNotHaveReceived('warning');
+    }
+
+    public function test_reply_to_is_cut_to_its_first_address_before_the_limit_is_checked()
+    {
+        Log::spy();
+
+        $this->sendRaw(fn (Message $message) => $message->getSymfonyMessage()->replyTo(
+            new Address('support@example.com', 'Support'),
+            new Address('sales@example.com', str_repeat('Sales ', 50))
+        ));
+
+        $this->assertSame([
+            ['header' => 'Reply-To', 'value' => 'Support <support@example.com>'],
+        ], $this->sentHeaders());
+
+        Log::shouldNotHaveReceived('warning');
+    }
+
     public function test_header_values_are_trimmed_and_unfolded()
     {
         // long enough for Symfony to fold it, short enough to fit the limit
@@ -289,6 +346,10 @@ class CustomHeadersTest extends TestCase
 
     protected function sendTaggedMailable(): void
     {
+        if (! class_exists(Headers::class)) {
+            $this->markTestSkipped('Mailable headers() needs Laravel 9.35 or later.');
+        }
+
         Mail::mailer('smtp2go')->to('customer@example.com')->send(new class () extends Mailable {
             public function build()
             {

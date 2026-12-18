@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Motomedialab\Smtp2Go\Providers;
 
 use Illuminate\Support\Facades\Mail;
@@ -10,10 +12,10 @@ class Smtp2GoServiceProvider extends ServiceProvider
 {
     public function boot(): void
     {
-        // register the smtp2go driver
+        // register the smtp2go driver, configured by whichever mailer uses it
         Mail::extend(
             'smtp2go',
-            fn (array $config = []) => app(Smtp2GoTransport::class)
+            fn (array $config = []) => $this->app->make(Smtp2GoTransport::class, ['config' => $config])
         );
     }
 }
